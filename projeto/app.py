@@ -6,12 +6,14 @@ import ssl
 import threading
 import time
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import requests  # para consultar a API do VirusTotal
 import whois
 from flask import Flask, render_template, request
+
+from network import BlockedAddressError, get_client_ip, resolve_public_ips
 
 
 app = Flask(__name__)
@@ -46,6 +48,7 @@ IP_COOLDOWN_SECONDS = 2
 IP_RATE_LIMIT = 8
 IP_RATE_WINDOW_SECONDS = 60
 VERY_RECENT_DOMAIN_DAYS = 7
+SSL_MAX_ADDRESSES = 3
 
 # Rate limiter simples em memória.
 # Guardamos os timestamps das últimas chamadas reais ao VirusTotal
@@ -94,6 +97,7 @@ translations = {
         "empty_url": "Não foi inserido nenhum link.",
         "https_missing": "O site não usa HTTPS.",
         "invalid_url": "O link parece inválido.",
+        "internal_address": "O link aponta para um endereço de rede interno ou reservado.",
         "suspicious_domain_format": "O nome do site parece estranho ou imitado (possível phishing).",
         "domain_created": "Domínio criado em {date} ({age} dias)",
         "domain_recent": "Domínio recente. Possível phishing.",
@@ -151,6 +155,7 @@ translations = {
         "empty_url": "No link was entered.",
         "https_missing": "The site does not use HTTPS.",
         "invalid_url": "The link appears to be invalid.",
+        "internal_address": "The link points to an internal or reserved network address.",
         "suspicious_domain_format": "The site name looks unusual or imitated (possible phishing).",
         "domain_created": "Domain created on {date} ({age} days)",
         "domain_recent": "Domain is recent. Possible phishing.",
@@ -208,6 +213,7 @@ translations = {
         "empty_url": "No se introdujo ningún enlace.",
         "https_missing": "El sitio no usa HTTPS.",
         "invalid_url": "El enlace parece inválido.",
+        "internal_address": "El enlace apunta a una dirección de red interna o reservada.",
         "suspicious_domain_format": "El nombre del sitio parece extraño o imitado (posible phishing).",
         "domain_created": "Dominio creado el {date} ({age} días)",
         "domain_recent": "Dominio reciente. Posible phishing.",
@@ -300,7 +306,7 @@ def check_whois(domain):
     if creation_date is None:
         return False, "domain_creation_unavailable", None, None
 
-    age_days = max((datetime.utcnow() - creation_date).days, 0)
+    age_days = max((datetime.now(timezone.utc).replace(tzinfo=None) - creation_date).days, 0)
 
     if creation_date > datetime(2020, 1, 1):
         return True, "domain_recent", age_days, creation_date
@@ -467,14 +473,18 @@ def cleanup_and_persist_abuseipdb_cache():
             pass
 
 
-def ssl_check_advanced(domain):
-    try:
-        context = ssl.create_default_context()
-        with socket.create_connection((domain, 443), timeout=5) as sock:
-            with context.wrap_socket(sock, server_hostname=domain):
-                return True
-    except Exception:
-        return False
+def ssl_check_advanced(domain, ips):
+    # Liga-se aos IPs já validados, sem voltar a resolver o domínio.
+    # O certificado continua a ser verificado contra o nome do domínio.
+    context = ssl.create_default_context()
+    for ip in ips[:SSL_MAX_ADDRESSES]:
+        try:
+            with socket.create_connection((ip, 443), timeout=5) as sock:
+                with context.wrap_socket(sock, server_hostname=domain):
+                    return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 def get_cached_virustotal_result(domain):
@@ -676,6 +686,14 @@ def check_client_rate_limit(ip_address, lang):
     now = time.time()
 
     with IP_RATE_LIMIT_LOCK:
+        # Remove clientes inativos para a memória não crescer sem limite.
+        for key in [
+            key
+            for key, entry in IP_DATA.items()
+            if now - entry["last_request"] >= IP_RATE_WINDOW_SECONDS
+        ]:
+            del IP_DATA[key]
+
         ip_entry = IP_DATA.setdefault(
             ip_address,
             {
@@ -719,7 +737,7 @@ def home():
 @app.route("/check", methods=["POST"])
 def check():
     lang = get_lang()
-    client_ip = request.remote_addr or "unknown"
+    client_ip = get_client_ip(request)
     rate_limit_message = check_client_rate_limit(client_ip, lang)
     if rate_limit_message:
         return rate_limit_message
@@ -743,6 +761,16 @@ def check():
 
     domain = normalize_domain(parsed_url.netloc)
     invalid_url = parsed_url.scheme not in {"http", "https"} or not is_valid_domain(domain)
+    invalid_url_key = "invalid_url"
+    resolved_ips = []
+
+    # Antes de qualquer ligação, recusa destinos internos (SSRF).
+    if not invalid_url:
+        try:
+            resolved_ips = resolve_public_ips(domain)
+        except BlockedAddressError:
+            invalid_url = True
+            invalid_url_key = "internal_address"
 
     if parsed_url.scheme != "https":
         score += 1
@@ -752,7 +780,7 @@ def check():
     if invalid_url:
         score += 1
         risk_score -= 21
-        problems.append(t("invalid_url", lang))
+        problems.append(t(invalid_url_key, lang))
 
     if url.count("-") > 2 or url.count("_") > 3 or url.count(".") > 5:
         score += 1
@@ -791,7 +819,7 @@ def check():
         info.append(t("message_source_unsure_info", lang))
 
     if not invalid_url:
-        if ssl_check_advanced(domain):
+        if ssl_check_advanced(domain, resolved_ips):
             info.append(t("ssl_valid", lang))
         else:
             # Penalização reduzida para não tornar o resultado excessivamente agressivo.
@@ -848,9 +876,10 @@ def check():
     # positivos em alojamentos partilhados (Cloudflare, AWS, etc.) e reduz o
     # número de chamadas à API gratuita.
     if not invalid_url and score >= 1:
-        try:
-            ip = socket.gethostbyname(domain)
-            ip_abuse_score = check_ip_abuse(ip)
+        if not resolved_ips:
+            info.append(t("abuseipdb_dns_failed", lang))
+        else:
+            ip_abuse_score = check_ip_abuse(resolved_ips[0])
 
             # A pontuação do IP nunca domina a decisão final. Um score alto no
             # AbuseIPDB acrescenta apenas 1 ponto; scores baixos/médios entram
@@ -863,10 +892,6 @@ def check():
                 problems.append(t("abuseipdb_ip_suspicious", lang))
             elif ip_abuse_score >= 1:
                 info.append(t("abuseipdb_ip_reports", lang))
-        except socket.gaierror:
-            info.append(t("abuseipdb_dns_failed", lang))
-        except OSError:
-            info.append(t("abuseipdb_unavailable", lang))
 
     risk_score = max(0, min(100, risk_score))
 
