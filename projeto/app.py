@@ -98,6 +98,7 @@ translations = {
         "https_missing": "O site não usa HTTPS.",
         "invalid_url": "O link parece inválido.",
         "internal_address": "O link aponta para um endereço de rede interno ou reservado.",
+        "userinfo_in_url": "O link tem um \"@\" antes do domínio, um truque usado para esconder o site verdadeiro.",
         "suspicious_domain_format": "O nome do site parece estranho ou imitado (possível phishing).",
         "domain_created": "Domínio criado em {date} ({age} dias)",
         "domain_recent": "Domínio recente. Possível phishing.",
@@ -156,6 +157,7 @@ translations = {
         "https_missing": "The site does not use HTTPS.",
         "invalid_url": "The link appears to be invalid.",
         "internal_address": "The link points to an internal or reserved network address.",
+        "userinfo_in_url": "The link has an \"@\" before the domain, a trick used to hide the real site.",
         "suspicious_domain_format": "The site name looks unusual or imitated (possible phishing).",
         "domain_created": "Domain created on {date} ({age} days)",
         "domain_recent": "Domain is recent. Possible phishing.",
@@ -214,6 +216,7 @@ translations = {
         "https_missing": "El sitio no usa HTTPS.",
         "invalid_url": "El enlace parece inválido.",
         "internal_address": "El enlace apunta a una dirección de red interna o reservada.",
+        "userinfo_in_url": "El enlace tiene una \"@\" antes del dominio, un truco usado para ocultar el sitio real.",
         "suspicious_domain_format": "El nombre del sitio parece extraño o imitado (posible phishing).",
         "domain_created": "Dominio creado el {date} ({age} días)",
         "domain_recent": "Dominio reciente. Posible phishing.",
@@ -262,8 +265,18 @@ def render_index(lang, **context):
     )
 
 
-def normalize_domain(netloc):
-    domain = (netloc or "").split(":")[0].lower().strip()
+def parse_url(url):
+    # Os browsers tratam "\" como "/". Sem isto, "https://mau.example\@google.com"
+    # seria analisado como google.com, mas abriria mau.example.
+    try:
+        return urlparse(url.replace("\\", "/"))
+    except ValueError:
+        return urlparse("")
+
+
+def normalize_domain(hostname):
+    # Recebe parsed_url.hostname, que já exclui "utilizador:password@" e a porta.
+    domain = (hostname or "").lower().strip()
     if domain.startswith("www."):
         domain = domain[4:]
     return domain
@@ -751,7 +764,7 @@ def check():
     if not url.startswith("http://") and not url.startswith("https://"):
         url = "https://" + url
 
-    parsed_url = urlparse(url)
+    parsed_url = parse_url(url)
 
     score = 0
     risk_score = 100
@@ -759,7 +772,7 @@ def check():
     info = []
     domain_age_days = None
 
-    domain = normalize_domain(parsed_url.netloc)
+    domain = normalize_domain(parsed_url.hostname)
     invalid_url = parsed_url.scheme not in {"http", "https"} or not is_valid_domain(domain)
     invalid_url_key = "invalid_url"
     resolved_ips = []
@@ -781,6 +794,12 @@ def check():
         score += 1
         risk_score -= 21
         problems.append(t(invalid_url_key, lang))
+
+    if "@" in parsed_url.netloc:
+        # Penalização suficiente para o link nunca ser apresentado como seguro.
+        score += 2
+        risk_score -= 30
+        problems.append(t("userinfo_in_url", lang))
 
     if url.count("-") > 2 or url.count("_") > 3 or url.count(".") > 5:
         score += 1

@@ -90,6 +90,46 @@ class CheckRouteTests(unittest.TestCase):
         connect.assert_called_once_with((PUBLIC_IP, 443), timeout=5)
         self.assertEqual(context.wrap_socket.call_args.kwargs["server_hostname"], "site.example")
 
+    def test_analyses_the_real_domain_and_warns_about_userinfo(self):
+        for url in (
+            "https://google.com:x@evil.example/login",
+            "https://google.com@evil.example",
+            "google.com:x@evil.example:8443",
+        ):
+            checklinks.IP_DATA.clear()
+            self.check_whois.reset_mock()
+            with self.subTest(url=url), \
+                    patch("network.socket.getaddrinfo", return_value=dns(PUBLIC_IP)), \
+                    patch.object(checklinks, "ssl_check_advanced", return_value=True), \
+                    patch.object(checklinks, "render_index", return_value="ok") as render:
+                self.check(url)
+                self.check_whois.assert_called_once_with("evil.example")
+                result = render.call_args.kwargs
+                self.assertIn(checklinks.t("userinfo_in_url", "en"), result["problems"])
+                self.assertNotEqual(result["status_key"], "low")
+
+    def test_normal_links_have_no_userinfo_warning(self):
+        for url, domain in (
+            ("https://medium.com/@luis", "medium.com"),
+            ("https://www.site.example:8080/?email=a@b.example", "site.example"),
+            # O browser abre evil.example; o resto é apenas o caminho.
+            ("https://evil.example\\@google.com", "evil.example"),
+        ):
+            checklinks.IP_DATA.clear()
+            self.check_whois.reset_mock()
+            with self.subTest(url=url), \
+                    patch("network.socket.getaddrinfo", return_value=dns(PUBLIC_IP)), \
+                    patch.object(checklinks, "ssl_check_advanced", return_value=True), \
+                    patch.object(checklinks, "render_index", return_value="ok") as render:
+                self.check(url)
+                self.check_whois.assert_called_once_with(domain)
+                self.assertEqual(render.call_args.kwargs["problems"], [])
+
+    def test_malformed_url_is_reported_as_invalid(self):
+        response = self.check("https://[")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(checklinks.t("invalid_url", "en"), response.text)
+
     def test_clients_behind_cloudflare_have_separate_limits(self):
         def headers(ip):
             return {"X-Real-IP": CLOUDFLARE_IP, "CF-Connecting-IP": ip}
