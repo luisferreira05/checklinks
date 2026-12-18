@@ -195,13 +195,17 @@ def decode_host(host):
     return ".".join(labels)
 
 
+def is_official(host):
+    return bool(GOOGLE_NATIONAL.fullmatch(host)) or any(belongs_to(host, domains) for _, _, domains in ENTRIES)
+
+
 def find_impersonation(host):
     """Devolve (tipo, marca) ou None.
 
     "lookalike": o nome disfarça a marca (paypa1, netfllx).
     "name": usa o nome da marca fora dos sites oficiais conhecidos.
     """
-    if GOOGLE_NATIONAL.fullmatch(host) or any(belongs_to(host, domains) for _, _, domains in ENTRIES):
+    if is_official(host):
         return None
 
     labels = decode_host(host).split(".")[:-1]

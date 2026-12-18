@@ -63,6 +63,8 @@ Get a security analysis with risk indicators
 
 No link checker is 100% reliable: "low risk" means no warning signs were found, not that the link is safe
 
+Google works to provide the most accurate and up-to-date information about unsafe web resources. However, Google cannot guarantee that its information is comprehensive and error-free: some risky sites may not be identified, and some safe sites may be identified in error.
+
 Shortened links are flagged, but the destination is not followed
 
 WHOIS may fail in some environments

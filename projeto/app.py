@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -14,7 +15,7 @@ import requests  # para consultar a API do VirusTotal
 import whois
 from flask import Flask, g, render_template, request
 
-from brands import belongs_to, find_impersonation
+from brands import belongs_to, find_impersonation, is_official
 from network import BlockedAddressError, get_client_ip, resolve_public_ips
 
 
@@ -29,9 +30,23 @@ ABUSEIPDB_API_KEY = os.getenv("ABUSEIPDB_API_KEY")
 # - mantém resultados em memória para resposta rápida
 # - persiste em JSON para sobreviver a reinícios da aplicação
 VT_CACHE = {}
-VT_CACHE_TTL_SECONDS = 3600  # 1 hora
+# As deteções duram mais; um site limpo pode passar a malicioso entretanto.
+VT_CACHE_TTL_CLEAN_SECONDS = 6 * 3600
+VT_CACHE_TTL_FLAGGED_SECONDS = 24 * 3600
+VT_CACHE_TTL_UNKNOWN_SECONDS = 3600
 VT_CACHE_MAX_ENTRIES = 1000
 VT_CACHE_FILE = os.path.join(os.path.dirname(__file__), "vt_cache.json")
+
+# Cache do Google Safe Browsing: só em memória e com o hash do link, para não
+# guardar endereços completos, que podem ter dados privados. A duração vem na
+# resposta da Google; este valor só serve quando ela não a indica.
+GSB_CACHE = {}
+GSB_CACHE_DEFAULT_SECONDS = 300
+GSB_CACHE_MAX_SECONDS = 24 * 3600
+GSB_CACHE_MAX_ENTRIES = 1000
+GSB_THREAT_TYPES = {
+    "MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION",
+}
 
 # Cache do AbuseIPDB:
 # A reputação de IP é usada apenas como sinal de apoio e pode envolver IPs
@@ -74,7 +89,8 @@ SHARED_HOSTING = (
     "pages.dev", "workers.dev", "r2.dev", "trycloudflare.com", "github.io", "gitlab.io",
     "netlify.app", "vercel.app", "web.app", "firebaseapp.com", "appspot.com", "run.app",
     "blogspot.com", "sites.google.com", "docs.google.com", "drive.google.com", "forms.gle",
-    "storage.googleapis.com", "translate.goog", "amazonaws.com", "cloudfront.net",
+    "storage.googleapis.com", "googleusercontent.com", "googlepages.com", "googledrive.com",
+    "translate.goog", "amazonaws.com", "cloudfront.net",
     "azurewebsites.net", "azurestaticapps.net", "core.windows.net", "onmicrosoft.com",
     "forms.office.com", "1drv.ms", "sharepoint.com", "dropbox.com", "herokuapp.com",
     "onrender.com", "up.railway.app", "fly.dev", "glitch.me", "replit.app", "repl.co",
@@ -94,6 +110,7 @@ VT_REQUEST_TIMESTAMPS = deque()
 
 # Locks para evitar race conditions se a app receber vários requests ao mesmo tempo.
 VT_CACHE_LOCK = threading.Lock()
+GSB_CACHE_LOCK = threading.Lock()
 VT_RATE_LIMIT_LOCK = threading.Lock()
 ABUSEIPDB_CACHE_LOCK = threading.Lock()
 IP_RATE_LIMIT_LOCK = threading.Lock()
@@ -123,7 +140,7 @@ translations = {
         "no_issues": "Não encontrámos sinais de risco nas verificações feitas.",
         "status_low": "🟢 Baixo risco",
         "status_suspicious": "🟡 Suspeito",
-        "status_danger": "🔴 Perigoso",
+        "status_danger": "🔴 Risco elevado",
         "site_safe": "Não encontrámos sinais de risco, mas isto não garante que o link seja seguro. Não introduzas dados se tiveres dúvidas.",
         "site_suspicious": "Há sinais de risco ou verificações em falta. Não introduzas dados sem confirmar o endereço junto da entidade oficial.",
         "site_danger": "Há sinais fortes de perigo. Não abras este link.",
@@ -147,7 +164,7 @@ translations = {
         "virustotal_malicious": "O domínio foi identificado como malicioso por sistemas de segurança.",
         "virustotal_suspicious": "O domínio é considerado suspeito por alguns sistemas.",
         "virustotal_unavailable": "VirusTotal temporariamente indisponível.",
-        "gsb_malicious": "O site foi identificado como perigoso (Google Safe Browsing).",
+        "gsb_malicious": "O Google Safe Browsing indica que este site pode ser perigoso (possível phishing ou software malicioso).",
         "gsb_unavailable": "Google Safe Browsing indisponível.",
         "vt_skipped_invalid": "A verificação no VirusTotal foi ignorada porque o link é inválido.",
         "vt_skipped_risky": "A verificação no VirusTotal foi ignorada porque já existem vários sinais locais de risco.",
@@ -164,6 +181,10 @@ translations = {
         "virustotal_clean": "VirusTotal: sem deteções para este domínio.",
         "virustotal_unknown": "O VirusTotal ainda não conhece este domínio.",
         "gsb_clean": "Google Safe Browsing: sem ameaças conhecidas neste link.",
+        "gsb_learn_phishing": "O que é phishing",
+        "gsb_learn_malware": "O que é software malicioso",
+        "gsb_notice": "A proteção do Google Safe Browsing não é perfeita: alguns sites perigosos podem não ser identificados e alguns sites seguros podem ser assinalados por engano.",
+        "official_site": "O domínio está na nossa lista de sites oficiais, por isso não foi preciso consultar o VirusTotal.",
         "reputation_unavailable": "Nenhum serviço de reputação respondeu, por isso não podemos dar este link como de baixo risco. Tenta mais tarde.",
         "privacy_notice": "Para a análise, o link é enviado ao Google Safe Browsing. O domínio é consultado no VirusTotal e em servidores WHOIS, e o IP do site pode ser consultado no AbuseIPDB. Não coles links privados, como os de recuperação de password.",
     },
@@ -191,7 +212,7 @@ translations = {
         "no_issues": "We found no signs of risk in the checks performed.",
         "status_low": "🟢 Low risk",
         "status_suspicious": "🟡 Suspicious",
-        "status_danger": "🔴 Dangerous",
+        "status_danger": "🔴 High risk",
         "site_safe": "We found no signs of risk, but this does not guarantee that the link is safe. If in doubt, do not enter any data.",
         "site_suspicious": "There are signs of risk or checks that could not be completed. Do not enter any data before confirming the address with the official source.",
         "site_danger": "There are strong signs of danger. Do not open this link.",
@@ -215,7 +236,7 @@ translations = {
         "virustotal_malicious": "The domain was identified as malicious by security systems.",
         "virustotal_suspicious": "The domain is considered suspicious by some systems.",
         "virustotal_unavailable": "VirusTotal is temporarily unavailable.",
-        "gsb_malicious": "The site was identified as dangerous (Google Safe Browsing).",
+        "gsb_malicious": "Google Safe Browsing indicates that this site may be dangerous (possible phishing or malicious software).",
         "gsb_unavailable": "Google Safe Browsing is unavailable.",
         "vt_skipped_invalid": "The VirusTotal check was skipped because the link is invalid.",
         "vt_skipped_risky": "The VirusTotal check was skipped because there are already several local risk signals.",
@@ -232,6 +253,10 @@ translations = {
         "virustotal_clean": "VirusTotal: no detections for this domain.",
         "virustotal_unknown": "VirusTotal does not know this domain yet.",
         "gsb_clean": "Google Safe Browsing: no known threats for this link.",
+        "gsb_learn_phishing": "What is phishing",
+        "gsb_learn_malware": "What is malicious software",
+        "gsb_notice": "Google Safe Browsing protection is not perfect: some risky sites may not be identified, and some safe sites may be identified in error.",
+        "official_site": "The domain is on our list of official sites, so VirusTotal did not need to be consulted.",
         "reputation_unavailable": "No reputation service responded, so we cannot rate this link as low risk. Try again later.",
         "privacy_notice": "To run the check, the link is sent to Google Safe Browsing. The domain is looked up on VirusTotal and WHOIS servers, and the site's IP may be looked up on AbuseIPDB. Do not paste private links, such as password reset links.",
     },
@@ -259,7 +284,7 @@ translations = {
         "no_issues": "No encontramos señales de riesgo en las comprobaciones realizadas.",
         "status_low": "🟢 Bajo riesgo",
         "status_suspicious": "🟡 Sospechoso",
-        "status_danger": "🔴 Peligroso",
+        "status_danger": "🔴 Riesgo alto",
         "site_safe": "No encontramos señales de riesgo, pero esto no garantiza que el enlace sea seguro. Si tienes dudas, no introduzcas datos.",
         "site_suspicious": "Hay señales de riesgo o comprobaciones incompletas. No introduzcas datos sin confirmar la dirección con la entidad oficial.",
         "site_danger": "Hay señales claras de peligro. No abras este enlace.",
@@ -283,7 +308,7 @@ translations = {
         "virustotal_malicious": "El dominio fue identificado como malicioso por sistemas de seguridad.",
         "virustotal_suspicious": "El dominio es considerado sospechoso por algunos sistemas.",
         "virustotal_unavailable": "VirusTotal no está disponible temporalmente.",
-        "gsb_malicious": "El sitio fue identificado como peligroso (Google Safe Browsing).",
+        "gsb_malicious": "Google Safe Browsing indica que este sitio puede ser peligroso (posible phishing o software malicioso).",
         "gsb_unavailable": "Google Safe Browsing no está disponible.",
         "vt_skipped_invalid": "La comprobación en VirusTotal se omitió porque el enlace es inválido.",
         "vt_skipped_risky": "La comprobación en VirusTotal se omitió porque ya hay varias señales locales de riesgo.",
@@ -300,6 +325,10 @@ translations = {
         "virustotal_clean": "VirusTotal: sin detecciones para este dominio.",
         "virustotal_unknown": "VirusTotal todavía no conoce este dominio.",
         "gsb_clean": "Google Safe Browsing: sin amenazas conocidas en este enlace.",
+        "gsb_learn_phishing": "Qué es el phishing",
+        "gsb_learn_malware": "Qué es el software malicioso",
+        "gsb_notice": "La protección de Google Safe Browsing no es perfecta: algunos sitios peligrosos pueden no identificarse y algunos sitios seguros pueden señalarse por error.",
+        "official_site": "El dominio está en nuestra lista de sitios oficiales, por lo que no fue necesario consultar VirusTotal.",
         "reputation_unavailable": "Ningún servicio de reputación respondió, así que no podemos calificar este enlace como de bajo riesgo. Inténtalo más tarde.",
         "privacy_notice": "Para el análisis, el enlace se envía a Google Safe Browsing. El dominio se consulta en VirusTotal y en servidores WHOIS, y la IP del sitio puede consultarse en AbuseIPDB. No pegues enlaces privados, como los de recuperación de contraseña.",
     },
@@ -619,10 +648,21 @@ def get_cached_virustotal_result(domain):
         return cached_entry["data"]
 
 
+def has_virustotal_detections(stats):
+    return stats.get("malicious", 0) > 0 or stats.get("suspicious", 0) > 1
+
+
 def store_cached_virustotal_result(domain, vt_stats):
+    if vt_stats.get("unknown"):
+        ttl = VT_CACHE_TTL_UNKNOWN_SECONDS
+    elif has_virustotal_detections(vt_stats):
+        ttl = VT_CACHE_TTL_FLAGGED_SECONDS
+    else:
+        ttl = VT_CACHE_TTL_CLEAN_SECONDS
+
     with VT_CACHE_LOCK:
         VT_CACHE[domain] = {
-            "expires_at": time.time() + VT_CACHE_TTL_SECONDS,
+            "expires_at": time.time() + ttl,
             "data": vt_stats,
         }
         trim_virustotal_cache_locked()
@@ -689,6 +729,8 @@ def check_virustotal(domain):
     # 2. Reutiliza resultados recentes do cache em memória/ficheiro.
     cached_stats = get_cached_virustotal_result(domain)
     if cached_stats is not None:
+        if cached_stats.get("unknown"):
+            return {"status": "desconhecido", "stats": None}
         return {"status": "cache", "stats": cached_stats}
 
     url = f"https://www.virustotal.com/api/v3/domains/{domain}"
@@ -701,6 +743,7 @@ def check_virustotal(domain):
 
         response = requests.get(url, headers=headers, timeout=5)
         if response.status_code == 404:
+            store_cached_virustotal_result(domain, {"unknown": True})
             return {"status": "desconhecido", "stats": None}
         if response.status_code != 200:
             return {"status": "indisponivel", "stats": None}
@@ -748,40 +791,93 @@ def check_ip_abuse(ip):
         return None
 
 
+def parse_google_duration(value):
+    # A Google envia durações como "300s" ou "3.5s".
+    try:
+        seconds = float(str(value).removesuffix("s"))
+    except ValueError:
+        return GSB_CACHE_DEFAULT_SECONDS
+    if not 0 <= seconds <= GSB_CACHE_MAX_SECONDS:
+        return GSB_CACHE_DEFAULT_SECONDS
+    return seconds
+
+
+def query_safe_browsing_v5(url):
+    """Devolve (resultado, segundos em cache); o resultado é None sem resposta válida."""
+    response = requests.get(
+        "https://safebrowsing.googleapis.com/v5/urls:search",
+        # Sem alt=json, a resposta vem em Protocol Buffers.
+        params={"urls": url, "alt": "json"},
+        headers={"X-Goog-Api-Key": GSB_API_KEY, "User-Agent": "checklinks/2.0"},
+        timeout=5,
+    )
+    if response.status_code != 200:
+        app.logger.warning("Safe Browsing v5: HTTP %s", response.status_code)
+        return None, 0
+
+    data = response.json()
+    flagged = any(
+        GSB_THREAT_TYPES.intersection(threat.get("threatTypes", []))
+        for threat in data.get("threats", [])
+    )
+    return flagged, parse_google_duration(data.get("cacheDuration"))
+
+
+def query_safe_browsing_v4(url):
+    """Versão descontinuada, usada só se a v5 falhar. Apagar quando a Google a desligar."""
+    response = requests.post(
+        "https://safebrowsing.googleapis.com/v4/threatMatches:find",
+        headers={"X-Goog-Api-Key": GSB_API_KEY},
+        json={
+            "client": {"clientId": "checklinks", "clientVersion": "2.0"},
+            "threatInfo": {
+                "threatTypes": ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE"],
+                "platformTypes": ["ANY_PLATFORM"],
+                "threatEntryTypes": ["URL"],
+                "threatEntries": [{"url": url}],
+            },
+        },
+        timeout=5,
+    )
+    if response.status_code != 200:
+        app.logger.warning("Safe Browsing v4: HTTP %s", response.status_code)
+        return None, 0
+    return bool(response.json().get("matches")), GSB_CACHE_DEFAULT_SECONDS
+
+
 def check_google_safe_browsing(url):
     # Consultado em todas as análises: vê o link completo, enquanto o VirusTotal
     # só recebe o domínio e não deteta uma página má num site legítimo.
-    # Devolve True (ameaça), False (sem ameaças) ou None (sem resposta).
-    # A API do Google Safe Browsing recebe o URL completo e devolve "matches"
-    # quando identifica malware ou engenharia social.
+    # Devolve True (possível ameaça), False (sem ameaças) ou None (sem resposta).
     if not GSB_API_KEY:
         return None
 
-    endpoint = "https://safebrowsing.googleapis.com/v4/threatMatches:find"
-    params = {"key": GSB_API_KEY}
-    payload = {
-        "client": {
-            "clientId": "checklinks",
-            "clientVersion": "1.0",
-        },
-        "threatInfo": {
-            "threatTypes": ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE"],
-            "platformTypes": ["ANY_PLATFORM"],
-            "threatEntryTypes": ["URL"],
-            "threatEntries": [{"url": url}],
-        },
-    }
+    key = hashlib.sha256(url.encode("utf-8", "surrogatepass")).hexdigest()
+    now = time.time()
+    with GSB_CACHE_LOCK:
+        cached = GSB_CACHE.get(key)
+        if cached and cached["expires_at"] > now:
+            return cached["flagged"]
 
-    try:
-        response = requests.post(endpoint, params=params, json=payload, timeout=5)
-        if response.status_code != 200:
-            return None
+    for query in (query_safe_browsing_v5, query_safe_browsing_v4):
+        try:
+            flagged, seconds = query(url)
+        except (requests.RequestException, ValueError, TypeError, AttributeError) as error:
+            # Só o tipo do erro: a mensagem pode incluir o link do utilizador.
+            app.logger.warning("%s: %s", query.__name__, type(error).__name__)
+            continue
+        if flagged is None:
+            continue
 
-        data = response.json()
-        return bool(data.get("matches"))
-    except (requests.RequestException, ValueError, TypeError):
-        # Qualquer falha de rede ou parsing devolve None para não quebrar a app.
-        return None
+        with GSB_CACHE_LOCK:
+            for old_key in [k for k, entry in GSB_CACHE.items() if entry["expires_at"] <= now]:
+                del GSB_CACHE[old_key]
+            while len(GSB_CACHE) >= GSB_CACHE_MAX_ENTRIES:
+                del GSB_CACHE[next(iter(GSB_CACHE))]
+            GSB_CACHE[key] = {"flagged": flagged, "expires_at": now + seconds}
+        return flagged
+
+    return None
 
 
 def check_client_rate_limit(ip_address, lang):
@@ -958,16 +1054,17 @@ def check():
         # Com o resultado já em "perigoso", poupa a quota do VirusTotal.
         if risk_score < SUSPICIOUS_MIN:
             info.append(t("vt_skipped_risky", lang))
+        elif gsb_result is False and is_official(host) and not belongs_to(domain, SHARED_HOSTING):
+            info.append(t("official_site", lang))
         elif not is_ip:
             vt_result = check_virustotal(domain)
             vt_stats = vt_result["stats"]
             if vt_stats:
                 vt_answered = True
                 malicious = vt_stats.get("malicious", 0)
-                suspicious = vt_stats.get("suspicious", 0)
                 if malicious > 3:
                     add_problem("virustotal_malicious", 30, DANGER_CAP)
-                elif malicious > 0 or suspicious > 1:
+                elif has_virustotal_detections(vt_stats):
                     add_problem("virustotal_suspicious", 15, SUSPICIOUS_CAP)
                 else:
                     info.append(t("virustotal_clean", lang))

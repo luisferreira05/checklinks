@@ -175,6 +175,19 @@ class VerdictTests(unittest.TestCase):
             with self.subTest(case=case):
                 self.assertEqual(self.analyse(**case)["status_key"], "low")
 
+    def test_official_sites_save_virustotal_requests(self):
+        result = self.analyse("https://www.netflix.com")
+        self.assertEqual(result["status_key"], "low")
+        self.mocks["check_virustotal"].assert_not_called()
+        # Sem resposta da Google, ou onde qualquer pessoa publica, continua a consultar.
+        for case in (
+            {"url": "https://www.netflix.com", "check_google_safe_browsing": None},
+            {"url": "https://sites.google.com/view/x"},
+        ):
+            with self.subTest(case=case):
+                self.analyse(**case)
+                self.mocks["check_virustotal"].assert_called_once()
+
     def test_www_is_kept_for_connections_only(self):
         self.analyse("https://www.uminho.pt/")
         self.mocks["resolve_public_ips"].assert_called_once_with("www.uminho.pt")
@@ -208,17 +221,29 @@ class ExternalServiceTests(unittest.TestCase):
         for code, status in ((404, "desconhecido"), (429, "indisponivel"), (500, "indisponivel")):
             with self.subTest(code=code), patch.object(checklinks, "VT_API_KEY", "x"), \
                     patch.object(checklinks, "VT_CACHE", {}), \
+                    patch.object(checklinks, "save_virustotal_cache_locked"), \
                     patch.object(checklinks, "take_virustotal_slot", return_value=True), \
                     patch("app.requests.get", return_value=MagicMock(status_code=code)):
                 self.assertEqual(checklinks.check_virustotal("site.example")["status"], status)
 
-    def test_safe_browsing_answers(self):
-        match = MagicMock(status_code=200, json=lambda: {"matches": [{}]})
-        clean = MagicMock(status_code=200, json=lambda: {})
-        failed = MagicMock(status_code=403)
-        for response, expected in ((match, True), (clean, False), (failed, None)):
-            with patch.object(checklinks, "GSB_API_KEY", "x"), patch("app.requests.post", return_value=response):
-                self.assertIs(checklinks.check_google_safe_browsing("https://site.example"), expected)
+    def test_virustotal_cache_time_depends_on_the_answer(self):
+        for stats, hours in (
+            ({"malicious": 0, "suspicious": 1}, 6), ({"malicious": 1}, 24), ({"unknown": True}, 1),
+        ):
+            with self.subTest(stats=stats), patch.object(checklinks, "VT_CACHE", {}) as cache, \
+                    patch.object(checklinks, "save_virustotal_cache_locked"), \
+                    patch("app.time.time", return_value=1000):
+                checklinks.store_cached_virustotal_result("site.example", stats)
+                self.assertEqual(cache["site.example"]["expires_at"], 1000 + hours * 3600)
+
+    def test_unknown_domain_uses_one_virustotal_request(self):
+        with patch.object(checklinks, "VT_API_KEY", "x"), patch.object(checklinks, "VT_CACHE", {}), \
+                patch.object(checklinks, "save_virustotal_cache_locked"), \
+                patch.object(checklinks, "take_virustotal_slot", return_value=True), \
+                patch("app.requests.get", return_value=MagicMock(status_code=404)) as get:
+            answers = [checklinks.check_virustotal("site.example") for _ in range(2)]
+        self.assertEqual(answers, [{"status": "desconhecido", "stats": None}] * 2)
+        get.assert_called_once()
 
     def test_ssl_distinguishes_bad_certificate_from_no_answer(self):
         context = MagicMock()
@@ -229,7 +254,77 @@ class ExternalServiceTests(unittest.TestCase):
             self.assertEqual(checklinks.ssl_check_advanced("site.example", [PUBLIC_IP]), "unreachable")
 
 
+class SafeBrowsingTests(unittest.TestCase):
+    URL = "https://site.example/a?b=1&c=2"
+
+    def setUp(self):
+        for patcher in (
+            patch.object(checklinks, "GSB_API_KEY", "chave"),
+            patch.object(checklinks, "GSB_CACHE", {}),
+            patch.object(checklinks.app.logger, "warning"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name in ("get", "post"):
+            patcher = patch(f"app.requests.{name}")
+            setattr(self, name, patcher.start())
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def answer(data=None, code=200):
+        return MagicMock(status_code=code, json=lambda: data)
+
+    def test_v5_request_and_answers(self):
+        phishing = {"threats": [{"url": "site.example/", "threatTypes": ["SOCIAL_ENGINEERING"]}]}
+        unspecified = {"threats": [{"url": "site.example/", "threatTypes": ["THREAT_TYPE_UNSPECIFIED"]}]}
+        for data, expected in ((phishing, True), ({"cacheDuration": "300s"}, False), ({}, False), (unspecified, False)):
+            checklinks.GSB_CACHE.clear()
+            self.get.return_value = self.answer(data)
+            with self.subTest(data=data):
+                self.assertIs(checklinks.check_google_safe_browsing(self.URL), expected)
+        self.post.assert_not_called()
+        self.assertEqual(self.get.call_args.args[0], "https://safebrowsing.googleapis.com/v5/urls:search")
+        self.assertEqual(self.get.call_args.kwargs["params"], {"urls": self.URL, "alt": "json"})
+
+    def test_falls_back_to_v4_and_then_to_no_answer(self):
+        self.get.return_value = self.answer(code=404)
+        self.post.return_value = self.answer({"matches": [{}]})
+        self.assertIs(checklinks.check_google_safe_browsing(self.URL), True)
+        checklinks.GSB_CACHE.clear()
+        self.get.side_effect = checklinks.requests.ConnectionError()
+        self.post.return_value = self.answer(code=429)
+        self.assertIsNone(checklinks.check_google_safe_browsing(self.URL))
+        self.assertEqual(checklinks.GSB_CACHE, {})
+
+    def test_cache_follows_google_duration_and_hides_the_link(self):
+        self.get.return_value = self.answer({"cacheDuration": "60.5s"})
+        with patch("app.time.time") as clock:
+            for now, requests_made in ((1000, 1), (1060, 1), (1061, 2)):
+                clock.return_value = now
+                checklinks.check_google_safe_browsing(self.URL)
+                self.assertEqual(self.get.call_count, requests_made)
+        self.assertNotIn("site.example", str(checklinks.GSB_CACHE))
+
+    def test_cache_has_a_maximum_size(self):
+        self.get.return_value = self.answer({"cacheDuration": "300s"})
+        with patch.object(checklinks, "GSB_CACHE_MAX_ENTRIES", 3):
+            for number in range(5):
+                checklinks.check_google_safe_browsing(f"https://site.example/{number}")
+        self.assertEqual(len(checklinks.GSB_CACHE), 3)
+
+    def test_invalid_durations_use_the_default(self):
+        for value in (None, "", "abc", "-1s", "nan", "999999s"):
+            with self.subTest(value=value):
+                self.assertEqual(checklinks.parse_google_duration(value), checklinks.GSB_CACHE_DEFAULT_SECONDS)
+
+
 class PageTests(unittest.TestCase):
+    def test_google_attribution_only_on_google_warnings(self):
+        for key, shown in (("gsb_malicious", True), ("virustotal_malicious", False)):
+            with self.subTest(key=key), checklinks.app.test_request_context():
+                page = checklinks.render_index("pt", status="x", problems=[checklinks.t(key, "pt")])
+                self.assertEqual("Advisory provided by Google" in page, shown)
+
     def test_security_headers_and_nonce(self):
         client = checklinks.app.test_client()
         first, second = client.get("/?lang=en"), client.get("/?lang=en")
