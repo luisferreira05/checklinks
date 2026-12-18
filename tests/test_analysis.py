@@ -115,6 +115,8 @@ class VerdictTests(unittest.TestCase):
             "check_ip_abuse": 0,
             **overrides,
         }
+        if values["resolve_public_ips"] is None:
+            del values["resolve_public_ips"]
         checklinks.IP_DATA.clear()
         self.addCleanup(checklinks.IP_DATA.clear)
         self.mocks = {}
@@ -194,6 +196,32 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(self.mocks["ssl_check_advanced"].call_args.args[0], "www.uminho.pt")
         self.mocks["check_whois"].assert_called_once_with("uminho.pt")
         self.mocks["check_virustotal"].assert_called_once_with("uminho.pt")
+
+    def analyse_with_dns(self, url, records):
+        """Como analyse(), mas com DNS simulado: {nome: [ips]}."""
+        def lookup(name, *args, **kwargs):
+            if name not in records:
+                raise socket.gaierror()
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443)) for ip in records[name]]
+
+        with patch("network.socket.getaddrinfo", side_effect=lookup):
+            return self.analyse(url, resolve_public_ips=None)
+
+    def test_tries_www_when_the_main_domain_has_no_address(self):
+        result = self.analyse_with_dns("uminho.pt:443/a?b=1", {"www.uminho.pt": [PUBLIC_IP]})
+        self.assertEqual((result["status_key"], result["problems"]), ("low", []))
+        self.assertIn(checklinks.t("www_used", "en").format(host="www.uminho.pt"), result["info"])
+        self.assertEqual(self.mocks["ssl_check_advanced"].call_args.args[0], "www.uminho.pt")
+        self.mocks["check_google_safe_browsing"].assert_called_once_with("https://www.uminho.pt:443/a?b=1")
+
+    def test_www_attempt_keeps_the_protections(self):
+        missing = self.analyse_with_dns("https://naoexiste.pt", {})
+        self.assertIn(checklinks.t("domain_unresolved", "en"), missing["problems"])
+        internal = self.analyse_with_dns("https://interno.pt", {"www.interno.pt": ["10.0.0.1"]})
+        self.assertIn(checklinks.t("internal_address", "en"), internal["problems"])
+        self.mocks["ssl_check_advanced"].assert_not_called()
+        subdomain = self.analyse_with_dns("https://login.site.pt", {"www.login.site.pt": [PUBLIC_IP]})
+        self.assertIn(checklinks.t("domain_unresolved", "en"), subdomain["problems"])
 
     def test_safe_browsing_gets_full_link_without_fragment(self):
         self.analyse("https://site.example/a?b=1#segredo")

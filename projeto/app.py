@@ -171,6 +171,7 @@ translations = {
         "abuseipdb_unavailable": "AbuseIPDB indisponível.",
         "abuseipdb_ip_suspicious": "O IP associado ao domínio tem histórico de atividade suspeita.",
         "abuseipdb_ip_reports": "O IP tem alguns relatórios, mas não é altamente suspeito.",
+        "www_used": "O endereço sem \"www\" não existe, por isso analisámos {host}.",
         "domain_unresolved": "O domínio não tem um endereço na internet. Pode não existir ou já ter sido desativado.",
         "ssl_unreachable": "Não foi possível ligar ao site por HTTPS para verificar o certificado.",
         "ip_address_link": "O link usa um endereço IP em vez de um nome. Os sites legítimos raramente o fazem.",
@@ -243,6 +244,7 @@ translations = {
         "abuseipdb_unavailable": "AbuseIPDB is unavailable.",
         "abuseipdb_ip_suspicious": "The IP associated with the domain has a history of suspicious activity.",
         "abuseipdb_ip_reports": "The IP has some reports, but is not highly suspicious.",
+        "www_used": "The address without \"www\" does not exist, so we checked {host}.",
         "domain_unresolved": "The domain has no internet address. It may not exist or may have been taken down.",
         "ssl_unreachable": "Could not connect to the site over HTTPS to check its certificate.",
         "ip_address_link": "The link uses an IP address instead of a name. Legitimate sites rarely do this.",
@@ -315,6 +317,7 @@ translations = {
         "abuseipdb_unavailable": "AbuseIPDB no está disponible.",
         "abuseipdb_ip_suspicious": "La IP asociada al dominio tiene historial de actividad sospechosa.",
         "abuseipdb_ip_reports": "La IP tiene algunos reportes, pero no es altamente sospechosa.",
+        "www_used": "La dirección sin \"www\" no existe, así que analizamos {host}.",
         "domain_unresolved": "El dominio no tiene una dirección en internet. Puede que no exista o que ya se haya desactivado.",
         "ssl_unreachable": "No se pudo conectar al sitio por HTTPS para comprobar el certificado.",
         "ip_address_link": "El enlace usa una dirección IP en lugar de un nombre. Los sitios legítimos rara vez lo hacen.",
@@ -401,6 +404,18 @@ def normalize_domain(host):
     # O "www." só é retirado para WHOIS e VirusTotal. As ligações usam o host
     # completo, porque há sites sem endereço na versão sem "www.".
     return host[4:] if host.startswith("www.") else host
+
+
+def can_try_www(host):
+    # Só domínios principais (uminho.pt, exemplo.com.br); em subdomínios não faz sentido.
+    labels = host.split(".")
+    if is_ip_host(host) or labels[0] == "www":
+        return False
+    return len(labels) == 2 or (
+        len(labels) == 3
+        and len(labels[2]) == 2
+        and labels[1] in {"com", "co", "org", "net", "edu", "gov", "ac"}
+    )
 
 
 def is_ip_host(host):
@@ -971,11 +986,20 @@ def check():
     # Antes de qualquer ligação, recusa destinos internos (SSRF).
     valid_host = parsed_url.scheme in {"http", "https"} and is_valid_domain(host)
     resolved_ips = []
+    lookup_url = parsed_url
     if not valid_host:
         add_problem("invalid_url", 21, SUSPICIOUS_CAP)
     else:
         try:
             resolved_ips = resolve_public_ips(host)
+            # Alguns sites só existem com "www." (ex.: uminho.pt não tem endereço).
+            if not resolved_ips and can_try_www(host):
+                resolved_ips = resolve_public_ips("www." + host)
+                if resolved_ips:
+                    host = "www." + host
+                    port = re.search(r":\d+$", parsed_url.netloc)
+                    lookup_url = lookup_url._replace(netloc=host + (port[0] if port else ""))
+                    info.append(t("www_used", lang).format(host=host))
         except BlockedAddressError:
             valid_host = False
             add_problem("internal_address", 21, SUSPICIOUS_CAP)
@@ -1042,7 +1066,7 @@ def check():
                 add_problem(f"ssl_{ssl_status}", 15, SUSPICIOUS_CAP)
 
         # 3. Reputação. Se nenhum serviço responder, o link nunca fica a verde.
-        gsb_result = check_google_safe_browsing(parsed_url._replace(fragment="").geturl())
+        gsb_result = check_google_safe_browsing(lookup_url._replace(fragment="").geturl())
         if gsb_result is True:
             add_problem("gsb_malicious", 50, CONFIRMED_THREAT_CAP)
         elif gsb_result is False:
