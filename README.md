@@ -9,7 +9,9 @@ It combines multiple security checks (WHOIS, SSL, IP reputation, etc.) to provid
 🌐 WHOIS lookup (domain age detection)
 🔒 SSL certificate validation
 🧠 Basic phishing heuristics
-🛡️ Integration with threat intelligence (e.g. AbuseIPDB, VirusTotal)
+🛡️ Integration with threat intelligence (Google Safe Browsing, VirusTotal, AbuseIPDB)
+
+🎭 Brand impersonation detection (e.g. netfl1x.com, ctt-encomendas.com)
 ⚡ Fast and simple interface
 🌍 Live Demo
 
@@ -59,9 +61,21 @@ Get a security analysis with risk indicators
 
 ⚠️ Limitations
 
+No link checker is 100% reliable: "low risk" means no warning signs were found, not that the link is safe
+
+Shortened links are flagged, but the destination is not followed
+
 WHOIS may fail in some environments
 External APIs may have rate limits
 This tool is for educational purposes and basic analysis
+
+🧪 Tests
+
+python -m unittest discover -s tests
+
+🔐 Privacy
+
+Links are sent to Google Safe Browsing. Domains are looked up on VirusTotal and WHOIS servers, and site IPs may be looked up on AbuseIPDB. Do not submit private links.
 
 🔒 Security Note
 

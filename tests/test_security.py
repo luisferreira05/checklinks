@@ -52,7 +52,7 @@ class CheckRouteTests(unittest.TestCase):
         self.addCleanup(checklinks.IP_DATA.clear)
         self.client = checklinks.app.test_client()
         for target, value in (
-            ("check_whois", (False, "domain_not_recent", 9000, datetime(2001, 1, 1))),
+            ("check_whois", (False, "domain_created", 9000, datetime(2001, 1, 1))),
             ("check_virustotal", {"status": "api", "stats": {"malicious": 0}}),
             ("check_google_safe_browsing", False),
             ("check_ip_abuse", 0),
@@ -75,6 +75,7 @@ class CheckRouteTests(unittest.TestCase):
                 connect.assert_not_called()
         self.check_whois.assert_not_called()
         self.check_virustotal.assert_not_called()
+        self.check_google_safe_browsing.assert_not_called()
         self.check_ip_abuse.assert_not_called()
 
     def test_connects_to_the_validated_ip_without_resolving_again(self):
@@ -100,7 +101,7 @@ class CheckRouteTests(unittest.TestCase):
             self.check_whois.reset_mock()
             with self.subTest(url=url), \
                     patch("network.socket.getaddrinfo", return_value=dns(PUBLIC_IP)), \
-                    patch.object(checklinks, "ssl_check_advanced", return_value=True), \
+                    patch.object(checklinks, "ssl_check_advanced", return_value="valid"), \
                     patch.object(checklinks, "render_index", return_value="ok") as render:
                 self.check(url)
                 self.check_whois.assert_called_once_with("evil.example")
@@ -119,7 +120,7 @@ class CheckRouteTests(unittest.TestCase):
             self.check_whois.reset_mock()
             with self.subTest(url=url), \
                     patch("network.socket.getaddrinfo", return_value=dns(PUBLIC_IP)), \
-                    patch.object(checklinks, "ssl_check_advanced", return_value=True), \
+                    patch.object(checklinks, "ssl_check_advanced", return_value="valid"), \
                     patch.object(checklinks, "render_index", return_value="ok") as render:
                 self.check(url)
                 self.check_whois.assert_called_once_with(domain)

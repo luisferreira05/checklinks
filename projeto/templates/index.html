@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ t("page_title") }}</title>
      <link rel="icon" type="image/png" href="{{ url_for('static', filename='logo.png') }}">
-    <style>
+    <style nonce="{{ csp_nonce }}">
         :root {
             --page-bg: #f6f8fb;
             --panel-bg: rgba(255, 255, 255, 0.86);
@@ -428,6 +428,15 @@
             line-height: 1.6;
         }
 
+        .privacy-notice {
+            max-width: 720px;
+            margin: 14px auto 0;
+            text-align: center;
+            font-size: 0.85rem;
+            line-height: 1.5;
+            opacity: 0.8;
+        }
+
         .clean-message {
             color: #166534;
             font-weight: 700;
@@ -586,6 +595,7 @@
                     placeholder="{{ t('input_placeholder') }}"
                     autocomplete="url"
                     inputmode="url"
+                    maxlength="{{ max_url_length }}"
                     required
                 >
                 <button type="submit" data-checking-text="{{ t('checking_text') }}">
@@ -593,6 +603,8 @@
                     <span class="button-label">{{ t("button_text") }}</span>
                 </button>
             </form>
+
+            <p class="privacy-notice">{{ t("privacy_notice") }}</p>
 
             <div class="social-links" aria-label="Social links">
                 <p>{{ t("created_by") }}</p>
@@ -617,7 +629,8 @@
                     {% endif %}
                     <div class="link-analisado">
                         <span>{{ t("analyzed_link") }}</span>
-                        {{ url }}
+                        {# Impede o Cloudflare de trocar links com "@" por "[email protected]". #}
+                        <!--email_off-->{{ url }}<!--/email_off-->
                     </div>
                 </section>
 
@@ -651,7 +664,7 @@
         {% endif %}
     </main>
 
-    <script>
+    <script nonce="{{ csp_nonce }}">
         // Status color logic uses a language-independent key from Flask.
         const statusKey = document.body.dataset.statusKey || "";
         const statusClasses = {

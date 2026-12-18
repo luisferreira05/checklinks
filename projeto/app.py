@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import secrets
 import socket
 import ssl
 import threading
@@ -11,8 +12,9 @@ from urllib.parse import urlparse
 
 import requests  # para consultar a API do VirusTotal
 import whois
-from flask import Flask, render_template, request
+from flask import Flask, g, render_template, request
 
+from brands import belongs_to, find_impersonation
 from network import BlockedAddressError, get_client_ip, resolve_public_ips
 
 
@@ -48,6 +50,39 @@ IP_COOLDOWN_SECONDS = 2
 IP_RATE_LIMIT = 8
 IP_RATE_WINDOW_SECONDS = 60
 VERY_RECENT_DOMAIN_DAYS = 7
+NEW_DOMAIN_DAYS = 30
+RECENT_DOMAIN_DAYS = 365
+MAX_URL_LENGTH = 2048
+
+# Limites da pontuação: >= 80 baixo risco, >= 60 suspeito, abaixo disso perigoso.
+LOW_RISK_MIN = 80
+SUSPICIOUS_MIN = 60
+# Tetos aplicados pelos sinais que, sozinhos, impedem um resultado melhor.
+SUSPICIOUS_CAP = 70
+DANGER_CAP = 40
+CONFIRMED_THREAT_CAP = 10
+
+SHORTENERS = (
+    "bit.ly", "bitly.com", "t.co", "tinyurl.com", "goo.gl", "ow.ly", "is.gd", "v.gd", "buff.ly",
+    "cutt.ly", "rebrand.ly", "rb.gy", "shorturl.at", "t.ly", "tiny.cc", "s.id", "lnkd.in",
+    "bl.ink", "soo.gd", "shorturl.asia", "urlz.fr", "qrco.de", "surl.li", "acortar.link",
+    "amzn.to", "dub.sh", "x.gd", "did.li", "n9.cl", "l.ead.me",
+)
+
+# Serviços onde qualquer pessoa pode publicar páginas, ficheiros ou formulários.
+SHARED_HOSTING = (
+    "pages.dev", "workers.dev", "r2.dev", "trycloudflare.com", "github.io", "gitlab.io",
+    "netlify.app", "vercel.app", "web.app", "firebaseapp.com", "appspot.com", "run.app",
+    "blogspot.com", "sites.google.com", "docs.google.com", "drive.google.com", "forms.gle",
+    "storage.googleapis.com", "translate.goog", "amazonaws.com", "cloudfront.net",
+    "azurewebsites.net", "azurestaticapps.net", "core.windows.net", "onmicrosoft.com",
+    "forms.office.com", "1drv.ms", "sharepoint.com", "dropbox.com", "herokuapp.com",
+    "onrender.com", "up.railway.app", "fly.dev", "glitch.me", "replit.app", "repl.co",
+    "surge.sh", "ngrok.io", "ngrok-free.app", "ngrok.app", "duckdns.org", "000webhostapp.com",
+    "weebly.com", "wixsite.com", "wixstudio.com", "wordpress.com", "webflow.io", "framer.app",
+    "framer.website", "notion.site", "canva.site", "godaddysites.com", "square.site",
+    "mystrikingly.com", "carrd.co", "jimdosite.com", "webador.com", "lovable.app",
+)
 SSL_MAX_ADDRESSES = 3
 
 # Rate limiter simples em memória.
@@ -85,13 +120,13 @@ translations = {
         "analyzed_link": "Link analisado",
         "problems_found": "Problemas encontrados",
         "information": "Informações",
-        "no_issues": "Nenhum problema encontrado, o site parece seguro.",
+        "no_issues": "Não encontrámos sinais de risco nas verificações feitas.",
         "status_low": "🟢 Baixo risco",
         "status_suspicious": "🟡 Suspeito",
         "status_danger": "🔴 Perigoso",
-        "site_safe": "O site parece seguro com base nas verificações realizadas.",
-        "site_suspicious": "O site apresenta alguns sinais suspeitos.",
-        "site_danger": "O site apresenta riscos significativos.",
+        "site_safe": "Não encontrámos sinais de risco, mas isto não garante que o link seja seguro. Não introduzas dados se tiveres dúvidas.",
+        "site_suspicious": "Há sinais de risco ou verificações em falta. Não introduzas dados sem confirmar o endereço junto da entidade oficial.",
+        "site_danger": "Há sinais fortes de perigo. Não abras este link.",
         "rate_too_fast": "Estás a fazer pedidos demasiado rápidos. Tenta novamente em alguns segundos.",
         "rate_limit_exceeded": "Limite de pedidos excedido. Tenta novamente daqui a 1 minuto.",
         "empty_url": "Não foi inserido nenhum link.",
@@ -101,13 +136,11 @@ translations = {
         "userinfo_in_url": "O link tem um \"@\" antes do domínio, um truque usado para esconder o site verdadeiro.",
         "suspicious_domain_format": "O nome do site parece estranho ou imitado (possível phishing).",
         "domain_created": "Domínio criado em {date} ({age} dias)",
-        "domain_recent": "Domínio recente. Possível phishing.",
-        "domain_not_recent": "Domínio não recente.",
+        "domain_recent": "Domínio criado há pouco tempo ({age} dias). Os sites de phishing costumam ser recentes.",
         "domain_creation_unavailable": "Data de criação do domínio indisponível.",
         "message_source_warning": "Links recebidos por mensagem, email ou chat são uma forma comum de phishing.",
         "message_source_unsure_info": "Não foi possível confirmar a origem do link. Mantém cuidado se tiver chegado por mensagem, email ou chat.",
         "message_source_recent_domain_warning": "Domínio muito recente e recebido por mensagem. Este é um forte sinal de possível phishing.",
-        "whois_timeout": "A verificação WHOIS demorou demasiado tempo.",
         "whois_failed": "Não foi possível concluir a verificação WHOIS.",
         "ssl_valid": "Certificado SSL válido.",
         "ssl_invalid": "O certificado SSL é inválido ou não confiável.",
@@ -121,7 +154,18 @@ translations = {
         "abuseipdb_unavailable": "AbuseIPDB indisponível.",
         "abuseipdb_ip_suspicious": "O IP associado ao domínio tem histórico de atividade suspeita.",
         "abuseipdb_ip_reports": "O IP tem alguns relatórios, mas não é altamente suspeito.",
-        "abuseipdb_dns_failed": "Não foi possível resolver o IP do domínio para análise AbuseIPDB.",
+        "domain_unresolved": "O domínio não tem um endereço na internet. Pode não existir ou já ter sido desativado.",
+        "ssl_unreachable": "Não foi possível ligar ao site por HTTPS para verificar o certificado.",
+        "ip_address_link": "O link usa um endereço IP em vez de um nome. Os sites legítimos raramente o fazem.",
+        "short_link": "Link encurtado: só foi analisado o serviço que o encurta, não o site de destino.",
+        "shared_hosting": "O site está num serviço onde qualquer pessoa pode publicar. A idade e a reputação do domínio não dizem quem o criou.",
+        "brand_name": "O endereço usa o nome {brand}, mas não está entre os sites oficiais que conhecemos.",
+        "brand_lookalike": "O endereço imita o nome {brand} com letras trocadas ou parecidas.",
+        "virustotal_clean": "VirusTotal: sem deteções para este domínio.",
+        "virustotal_unknown": "O VirusTotal ainda não conhece este domínio.",
+        "gsb_clean": "Google Safe Browsing: sem ameaças conhecidas neste link.",
+        "reputation_unavailable": "Nenhum serviço de reputação respondeu, por isso não podemos dar este link como de baixo risco. Tenta mais tarde.",
+        "privacy_notice": "Para a análise, o link é enviado ao Google Safe Browsing. O domínio é consultado no VirusTotal e em servidores WHOIS, e o IP do site pode ser consultado no AbuseIPDB. Não coles links privados, como os de recuperação de password.",
     },
     "en": {
         "page_title": "Website Safety Checker",
@@ -144,13 +188,13 @@ translations = {
         "analyzed_link": "Analyzed link",
         "problems_found": "Problems found",
         "information": "Information",
-        "no_issues": "No issues found, site appears safe.",
+        "no_issues": "We found no signs of risk in the checks performed.",
         "status_low": "🟢 Low risk",
         "status_suspicious": "🟡 Suspicious",
         "status_danger": "🔴 Dangerous",
-        "site_safe": "The site appears safe based on the checks performed.",
-        "site_suspicious": "The site shows some suspicious signs.",
-        "site_danger": "The site shows significant risks.",
+        "site_safe": "We found no signs of risk, but this does not guarantee that the link is safe. If in doubt, do not enter any data.",
+        "site_suspicious": "There are signs of risk or checks that could not be completed. Do not enter any data before confirming the address with the official source.",
+        "site_danger": "There are strong signs of danger. Do not open this link.",
         "rate_too_fast": "You are making requests too quickly. Try again in a few seconds.",
         "rate_limit_exceeded": "Request limit exceeded. Try again in 1 minute.",
         "empty_url": "No link was entered.",
@@ -160,13 +204,11 @@ translations = {
         "userinfo_in_url": "The link has an \"@\" before the domain, a trick used to hide the real site.",
         "suspicious_domain_format": "The site name looks unusual or imitated (possible phishing).",
         "domain_created": "Domain created on {date} ({age} days)",
-        "domain_recent": "Domain is recent. Possible phishing.",
-        "domain_not_recent": "Domain is not recent.",
+        "domain_recent": "The domain was created recently ({age} days ago). Phishing sites are often new.",
         "domain_creation_unavailable": "Domain creation date is unavailable.",
         "message_source_warning": "Links received through messages, emails, or chats are a common phishing vector.",
         "message_source_unsure_info": "The link source could not be confirmed. Stay cautious if it arrived through a message, email, or chat.",
         "message_source_recent_domain_warning": "Very recent domain received through a message. This is a strong phishing warning sign.",
-        "whois_timeout": "The WHOIS check took too long.",
         "whois_failed": "The WHOIS check could not be completed.",
         "ssl_valid": "Valid SSL certificate.",
         "ssl_invalid": "The SSL certificate is invalid or not trusted.",
@@ -180,7 +222,18 @@ translations = {
         "abuseipdb_unavailable": "AbuseIPDB is unavailable.",
         "abuseipdb_ip_suspicious": "The IP associated with the domain has a history of suspicious activity.",
         "abuseipdb_ip_reports": "The IP has some reports, but is not highly suspicious.",
-        "abuseipdb_dns_failed": "Could not resolve the domain IP for AbuseIPDB analysis.",
+        "domain_unresolved": "The domain has no internet address. It may not exist or may have been taken down.",
+        "ssl_unreachable": "Could not connect to the site over HTTPS to check its certificate.",
+        "ip_address_link": "The link uses an IP address instead of a name. Legitimate sites rarely do this.",
+        "short_link": "Shortened link: only the shortening service was checked, not the destination site.",
+        "shared_hosting": "The site is on a service where anyone can publish. The domain's age and reputation do not tell you who created it.",
+        "brand_name": "The address uses the name {brand}, but it is not among the official sites we know.",
+        "brand_lookalike": "The address imitates the name {brand} with swapped or similar letters.",
+        "virustotal_clean": "VirusTotal: no detections for this domain.",
+        "virustotal_unknown": "VirusTotal does not know this domain yet.",
+        "gsb_clean": "Google Safe Browsing: no known threats for this link.",
+        "reputation_unavailable": "No reputation service responded, so we cannot rate this link as low risk. Try again later.",
+        "privacy_notice": "To run the check, the link is sent to Google Safe Browsing. The domain is looked up on VirusTotal and WHOIS servers, and the site's IP may be looked up on AbuseIPDB. Do not paste private links, such as password reset links.",
     },
     "es": {
         "page_title": "Verificador de Seguridad de Sitios",
@@ -203,13 +256,13 @@ translations = {
         "analyzed_link": "Enlace analizado",
         "problems_found": "Problemas encontrados",
         "information": "Información",
-        "no_issues": "No se encontraron problemas, el sitio parece seguro.",
+        "no_issues": "No encontramos señales de riesgo en las comprobaciones realizadas.",
         "status_low": "🟢 Bajo riesgo",
         "status_suspicious": "🟡 Sospechoso",
         "status_danger": "🔴 Peligroso",
-        "site_safe": "El sitio parece seguro según las comprobaciones realizadas.",
-        "site_suspicious": "El sitio presenta algunas señales sospechosas.",
-        "site_danger": "El sitio presenta riesgos significativos.",
+        "site_safe": "No encontramos señales de riesgo, pero esto no garantiza que el enlace sea seguro. Si tienes dudas, no introduzcas datos.",
+        "site_suspicious": "Hay señales de riesgo o comprobaciones incompletas. No introduzcas datos sin confirmar la dirección con la entidad oficial.",
+        "site_danger": "Hay señales claras de peligro. No abras este enlace.",
         "rate_too_fast": "Estás haciendo solicitudes demasiado rápido. Inténtalo de nuevo en unos segundos.",
         "rate_limit_exceeded": "Límite de solicitudes excedido. Inténtalo de nuevo en 1 minuto.",
         "empty_url": "No se introdujo ningún enlace.",
@@ -219,13 +272,11 @@ translations = {
         "userinfo_in_url": "El enlace tiene una \"@\" antes del dominio, un truco usado para ocultar el sitio real.",
         "suspicious_domain_format": "El nombre del sitio parece extraño o imitado (posible phishing).",
         "domain_created": "Dominio creado el {date} ({age} días)",
-        "domain_recent": "Dominio reciente. Posible phishing.",
-        "domain_not_recent": "Dominio no reciente.",
+        "domain_recent": "El dominio se creó hace poco ({age} días). Los sitios de phishing suelen ser recientes.",
         "domain_creation_unavailable": "Fecha de creación del dominio no disponible.",
         "message_source_warning": "Los enlaces recibidos por mensaje, correo electrónico o chat son una forma común de phishing.",
         "message_source_unsure_info": "No se pudo confirmar el origen del enlace. Mantén la precaución si llegó por mensaje, correo electrónico o chat.",
         "message_source_recent_domain_warning": "Dominio muy reciente recibido por mensaje. Esta es una señal fuerte de posible phishing.",
-        "whois_timeout": "La comprobación WHOIS tardó demasiado.",
         "whois_failed": "No se pudo completar la comprobación WHOIS.",
         "ssl_valid": "Certificado SSL válido.",
         "ssl_invalid": "El certificado SSL es inválido o no es confiable.",
@@ -239,7 +290,18 @@ translations = {
         "abuseipdb_unavailable": "AbuseIPDB no está disponible.",
         "abuseipdb_ip_suspicious": "La IP asociada al dominio tiene historial de actividad sospechosa.",
         "abuseipdb_ip_reports": "La IP tiene algunos reportes, pero no es altamente sospechosa.",
-        "abuseipdb_dns_failed": "No se pudo resolver la IP del dominio para el análisis de AbuseIPDB.",
+        "domain_unresolved": "El dominio no tiene una dirección en internet. Puede que no exista o que ya se haya desactivado.",
+        "ssl_unreachable": "No se pudo conectar al sitio por HTTPS para comprobar el certificado.",
+        "ip_address_link": "El enlace usa una dirección IP en lugar de un nombre. Los sitios legítimos rara vez lo hacen.",
+        "short_link": "Enlace acortado: solo se analizó el servicio que lo acorta, no el sitio de destino.",
+        "shared_hosting": "El sitio está en un servicio donde cualquiera puede publicar. La antigüedad y la reputación del dominio no indican quién lo creó.",
+        "brand_name": "La dirección usa el nombre {brand}, pero no está entre los sitios oficiales que conocemos.",
+        "brand_lookalike": "La dirección imita el nombre {brand} con letras cambiadas o parecidas.",
+        "virustotal_clean": "VirusTotal: sin detecciones para este dominio.",
+        "virustotal_unknown": "VirusTotal todavía no conoce este dominio.",
+        "gsb_clean": "Google Safe Browsing: sin amenazas conocidas en este enlace.",
+        "reputation_unavailable": "Ningún servicio de reputación respondió, así que no podemos calificar este enlace como de bajo riesgo. Inténtalo más tarde.",
+        "privacy_notice": "Para el análisis, el enlace se envía a Google Safe Browsing. El dominio se consulta en VirusTotal y en servidores WHOIS, y la IP del sitio puede consultarse en AbuseIPDB. No pegues enlaces privados, como los de recuperación de contraseña.",
     },
 }
 
@@ -255,11 +317,31 @@ def t(key, lang):
     return translations.get(lang, translations["pt"]).get(key, key)
 
 
+@app.after_request
+def add_security_headers(response):
+    nonce = getattr(g, "csp_nonce", None)
+    inline = f" 'nonce-{nonce}'" if nonce else ""
+    response.headers["Content-Security-Policy"] = (
+        f"default-src 'none'; script-src 'self'{inline}; style-src 'self'{inline}; "
+        "img-src 'self' data:; connect-src 'self'; form-action 'self'; "
+        "base-uri 'none'; frame-ancestors 'none'"
+    )
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Strict-Transport-Security"] = "max-age=31536000"
+    if request.endpoint != "static":
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 def render_index(lang, **context):
+    g.csp_nonce = secrets.token_urlsafe(16)
     return render_template(
         "index.html",
         lang=lang,
-        translations=translations,
+        csp_nonce=g.csp_nonce,
+        max_url_length=MAX_URL_LENGTH,
         t=lambda key: t(key, lang),
         **context,
     )
@@ -274,12 +356,27 @@ def parse_url(url):
         return urlparse("")
 
 
-def normalize_domain(hostname):
+def normalize_host(hostname):
     # Recebe parsed_url.hostname, que já exclui "utilizador:password@" e a porta.
-    domain = (hostname or "").lower().strip()
-    if domain.startswith("www."):
-        domain = domain[4:]
-    return domain
+    # Os nomes com acentos ou outros alfabetos passam a Punycode (xn--).
+    host = (hostname or "").lower().strip().rstrip(".")
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii")
+        except UnicodeError:
+            return ""
+    return host
+
+
+def normalize_domain(host):
+    # O "www." só é retirado para WHOIS e VirusTotal. As ligações usam o host
+    # completo, porque há sites sem endereço na versão sem "www.".
+    return host[4:] if host.startswith("www.") else host
+
+
+def is_ip_host(host):
+    # Inclui formas como 127.1 e 0x7f.0.0.1, que os browsers aceitam como IP.
+    return bool(re.fullmatch(r"(?:0x[0-9a-f]*|[0-9]+)", host.rsplit(".", 1)[-1]))
 
 
 def is_valid_domain(domain):
@@ -321,10 +418,10 @@ def check_whois(domain):
 
     age_days = max((datetime.now(timezone.utc).replace(tzinfo=None) - creation_date).days, 0)
 
-    if creation_date > datetime(2020, 1, 1):
+    if age_days <= RECENT_DOMAIN_DAYS:
         return True, "domain_recent", age_days, creation_date
 
-    return False, "domain_not_recent", age_days, creation_date
+    return False, "domain_created", age_days, creation_date
 
 
 def normalize_message_source(raw_value):
@@ -489,15 +586,18 @@ def cleanup_and_persist_abuseipdb_cache():
 def ssl_check_advanced(domain, ips):
     # Liga-se aos IPs já validados, sem voltar a resolver o domínio.
     # O certificado continua a ser verificado contra o nome do domínio.
+    # Distingue um certificado inválido de um site que não respondeu.
     context = ssl.create_default_context()
     for ip in ips[:SSL_MAX_ADDRESSES]:
         try:
             with socket.create_connection((ip, 443), timeout=5) as sock:
                 with context.wrap_socket(sock, server_hostname=domain):
-                    return True
+                    return "valid"
+        except ssl.SSLCertVerificationError:
+            return "invalid"
         except (OSError, ValueError):
             continue
-    return False
+    return "unreachable"
 
 
 def get_cached_virustotal_result(domain):
@@ -532,23 +632,21 @@ def store_cached_virustotal_result(domain, vt_stats):
             pass
 
 
-def wait_for_virustotal_slot():
-    # Requests servidos do cache não contam para o limite.
-    # Apenas chamadas reais à API passam por esta fila de controlo.
-    while True:
-        now = time.time()
+def take_virustotal_slot():
+    # Só as chamadas reais à API contam para o limite; a cache não passa por aqui.
+    # Sem vaga, não espera: prender o pedido até 60 segundos deixaria a app
+    # bloqueada com poucos visitantes. A análise segue com o Safe Browsing.
+    now = time.time()
 
-        with VT_RATE_LIMIT_LOCK:
-            while VT_REQUEST_TIMESTAMPS and now - VT_REQUEST_TIMESTAMPS[0] >= VT_RATE_WINDOW_SECONDS:
-                VT_REQUEST_TIMESTAMPS.popleft()
+    with VT_RATE_LIMIT_LOCK:
+        while VT_REQUEST_TIMESTAMPS and now - VT_REQUEST_TIMESTAMPS[0] >= VT_RATE_WINDOW_SECONDS:
+            VT_REQUEST_TIMESTAMPS.popleft()
 
-            if len(VT_REQUEST_TIMESTAMPS) < VT_RATE_LIMIT:
-                VT_REQUEST_TIMESTAMPS.append(now)
-                return
+        if len(VT_REQUEST_TIMESTAMPS) >= VT_RATE_LIMIT:
+            return False
 
-            sleep_seconds = VT_RATE_WINDOW_SECONDS - (now - VT_REQUEST_TIMESTAMPS[0])
-
-        time.sleep(max(sleep_seconds, 0.1))
+        VT_REQUEST_TIMESTAMPS.append(now)
+        return True
 
 
 def get_cached_abuseipdb_result(ip):
@@ -597,10 +695,13 @@ def check_virustotal(domain):
     headers = {"x-apikey": VT_API_KEY}  
 
     try:
-        # 3. Antes de fazer uma chamada real, espera por uma vaga no rate limiter.
-        wait_for_virustotal_slot()
+        # 3. Antes de fazer uma chamada real, confirma que há vaga no rate limiter.
+        if not take_virustotal_slot():
+            return {"status": "indisponivel", "stats": None}
 
         response = requests.get(url, headers=headers, timeout=5)
+        if response.status_code == 404:
+            return {"status": "desconhecido", "stats": None}
         if response.status_code != 200:
             return {"status": "indisponivel", "stats": None}
 
@@ -648,7 +749,9 @@ def check_ip_abuse(ip):
 
 
 def check_google_safe_browsing(url):
-    # Fallback de reputação: só é usado quando o VirusTotal não consegue responder.
+    # Consultado em todas as análises: vê o link completo, enquanto o VirusTotal
+    # só recebe o domínio e não deteta uma página má num site legítimo.
+    # Devolve True (ameaça), False (sem ameaças) ou None (sem resposta).
     # A API do Google Safe Browsing recebe o URL completo e devolve "matches"
     # quando identifica malware ou engenharia social.
     if not GSB_API_KEY:
@@ -662,7 +765,7 @@ def check_google_safe_browsing(url):
             "clientVersion": "1.0",
         },
         "threatInfo": {
-            "threatTypes": ["MALWARE", "SOCIAL_ENGINEERING"],
+            "threatTypes": ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE"],
             "platformTypes": ["ANY_PLATFORM"],
             "threatEntryTypes": ["URL"],
             "threatEntries": [{"url": url}],
@@ -679,17 +782,6 @@ def check_google_safe_browsing(url):
     except (requests.RequestException, ValueError, TypeError):
         # Qualquer falha de rede ou parsing devolve None para não quebrar a app.
         return None
-
-
-def should_query_virustotal(invalid_url, problems):
-    # Lógica de decisão:
-    # - nunca consulta para URLs inválidos
-    # - ainda consulta quando há poucos sinais locais, para ganhar contexto externo
-    # - evita a chamada apenas quando já existem vários problemas claros
-    if invalid_url:
-        return False
-
-    return len(problems) < 3
 
 
 def check_client_rate_limit(ip_address, lang):
@@ -760,165 +852,153 @@ def check():
 
     if not url:
         return t("empty_url", lang)
+    if len(url) > MAX_URL_LENGTH:
+        return t("invalid_url", lang)
 
-    if not url.startswith("http://") and not url.startswith("https://"):
+    if not url.lower().startswith(("http://", "https://")):
         url = "https://" + url
 
     parsed_url = parse_url(url)
+    host = normalize_host(parsed_url.hostname)
+    domain = normalize_domain(host)
+    from_message = message_source == "yes"
 
-    score = 0
     risk_score = 100
     problems = []
     info = []
-    domain_age_days = None
 
-    domain = normalize_domain(parsed_url.hostname)
-    invalid_url = parsed_url.scheme not in {"http", "https"} or not is_valid_domain(domain)
-    invalid_url_key = "invalid_url"
-    resolved_ips = []
+    def add_problem(key, penalty=0, cap=100, **values):
+        nonlocal risk_score
+        risk_score = min(risk_score - penalty, cap)
+        problems.append(t(key, lang).format(**values))
 
     # Antes de qualquer ligação, recusa destinos internos (SSRF).
-    if not invalid_url:
+    valid_host = parsed_url.scheme in {"http", "https"} and is_valid_domain(host)
+    resolved_ips = []
+    if not valid_host:
+        add_problem("invalid_url", 21, SUSPICIOUS_CAP)
+    else:
         try:
-            resolved_ips = resolve_public_ips(domain)
+            resolved_ips = resolve_public_ips(host)
         except BlockedAddressError:
-            invalid_url = True
-            invalid_url_key = "internal_address"
+            valid_host = False
+            add_problem("internal_address", 21, SUSPICIOUS_CAP)
 
+    # 1. Sinais no próprio endereço.
     if parsed_url.scheme != "https":
-        score += 1
-        risk_score -= 21
-        problems.append(t("https_missing", lang))
-
-    if invalid_url:
-        score += 1
-        risk_score -= 21
-        problems.append(t(invalid_url_key, lang))
+        add_problem("https_missing", 21)
 
     if "@" in parsed_url.netloc:
-        # Penalização suficiente para o link nunca ser apresentado como seguro.
-        score += 2
-        risk_score -= 30
-        problems.append(t("userinfo_in_url", lang))
+        add_problem("userinfo_in_url", 30)
 
-    if url.count("-") > 2 or url.count("_") > 3 or url.count(".") > 5:
-        score += 1
-        risk_score -= 10
-        problems.append(t("suspicious_domain_format", lang))
+    # Só o nome do site conta: hífenes no caminho são normais em notícias e blogues.
+    if host.count("-") > 3 or host.count(".") > 4:
+        add_problem("suspicious_domain_format", 10)
 
-    # WHOIS via biblioteca Python, compatível com ambientes cloud sem binário whois.
-    if not invalid_url:
-        is_recent, whois_message_key, domain_age_days, creation_date = check_whois(domain)
+    impersonation = find_impersonation(host) if valid_host else None
+    if impersonation:
+        kind, brand = impersonation
+        strong = kind == "lookalike" or from_message
+        add_problem(f"brand_{kind}", 30, DANGER_CAP if strong else SUSPICIOUS_CAP, brand=brand)
 
-        if is_recent:
-            score += 1
-            risk_score -= 10
-            problems.append(t("domain_recent", lang))
-        elif creation_date is not None and domain_age_days is not None:
-            info.append(
-                t("domain_created", lang).format(
-                    date=creation_date.strftime("%Y-%m-%d"),
-                    age=domain_age_days,
-                )
-            )
-        else:
-            info.append(t(whois_message_key, lang))
-
-    if message_source == "yes":
-        score += 1
-        risk_score -= 10
-        problems.append(t("message_source_warning", lang))
-
-        if domain_age_days is not None and domain_age_days <= VERY_RECENT_DOMAIN_DAYS:
-            score += 2
-            risk_score -= 20
-            problems.append(t("message_source_recent_domain_warning", lang))
+    if from_message:
+        add_problem("message_source_warning", 10)
     elif message_source == "not_sure":
         risk_score -= 5
         info.append(t("message_source_unsure_info", lang))
 
-    if not invalid_url:
-        if ssl_check_advanced(domain, resolved_ips):
-            info.append(t("ssl_valid", lang))
-        else:
-            # Penalização reduzida para não tornar o resultado excessivamente agressivo.
-            score += 1
-            risk_score -= 15
-            problems.append(t("ssl_invalid", lang))
+    # 2. Verificações que contactam serviços externos.
+    if valid_host:
+        is_ip = is_ip_host(host)
+        if is_ip:
+            add_problem("ip_address_link", 20, SUSPICIOUS_CAP)
+        if belongs_to(domain, SHORTENERS):
+            add_problem("short_link", 15, SUSPICIOUS_CAP)
+        if belongs_to(domain, SHARED_HOSTING):
+            add_problem("shared_hosting", 15)
 
-    should_call_vt = should_query_virustotal(invalid_url, problems)
+        if not is_ip:
+            is_recent, whois_message_key, age_days, creation_date = check_whois(domain)
+            if is_recent:
+                if age_days <= NEW_DOMAIN_DAYS:
+                    add_problem("domain_recent", 30, SUSPICIOUS_CAP, age=age_days)
+                else:
+                    add_problem("domain_recent", 15, age=age_days)
+                if from_message and age_days <= VERY_RECENT_DOMAIN_DAYS:
+                    add_problem("message_source_recent_domain_warning", 20, DANGER_CAP)
+            elif creation_date is not None:
+                info.append(
+                    t("domain_created", lang).format(
+                        date=creation_date.strftime("%Y-%m-%d"),
+                        age=age_days,
+                    )
+                )
+            else:
+                info.append(t(whois_message_key, lang))
 
-    if should_call_vt:
-        vt_result = check_virustotal(domain)
-        vt_stats = vt_result["stats"]
-
-        if vt_stats:
-            malicious = vt_stats.get("malicious", 0)
-            suspicious = vt_stats.get("suspicious", 0)
-
-            if malicious > 3:  # limiar mais alto para evitar falsos positivos
-                score += 2
-                risk_score -= 30
-                problems.append(t("virustotal_malicious", lang))
-            elif malicious > 0 and suspicious > 0:
-                score += 1
-                risk_score -= 15
-                problems.append(t("virustotal_suspicious", lang))
-        elif vt_stats is None or vt_result["status"] == "indisponivel":
-            # Modo degradado de segurança: se o VirusTotal estiver indisponível,
-            # aplicamos "fail closed" e tornamos os sinais locais mais rigorosos.
-            existing_problem_count = len(problems)
-            score += 1
-            risk_score -= 10
-            if existing_problem_count > 0:
-                extra_penalty = existing_problem_count * 2
-                risk_score -= extra_penalty
-            if existing_problem_count >= 2:
-                risk_score = min(risk_score, 79)
-
-            # Fallback: se o VirusTotal falhar, consultamos o Google Safe Browsing
-            # para manter uma segunda camada de deteção sem alterar a lógica principal.
-            gsb_result = check_google_safe_browsing(url)
-            if gsb_result is True:
-                score += 2
-                risk_score -= 30
-                problems.append(t("gsb_malicious", lang))
-            elif gsb_result is None:
-                info.append(t("gsb_unavailable", lang))
-    elif invalid_url:
-        info.append(t("vt_skipped_invalid", lang))
-    else:
-        info.append(t("vt_skipped_risky", lang))
-
-    # Reputação de IP é um sinal auxiliar: só consultamos o AbuseIPDB quando
-    # o domínio é válido e já existe pelo menos um problema. Isto evita falsos
-    # positivos em alojamentos partilhados (Cloudflare, AWS, etc.) e reduz o
-    # número de chamadas à API gratuita.
-    if not invalid_url and score >= 1:
         if not resolved_ips:
-            info.append(t("abuseipdb_dns_failed", lang))
+            add_problem("domain_unresolved", 15, SUSPICIOUS_CAP)
         else:
-            ip_abuse_score = check_ip_abuse(resolved_ips[0])
+            ssl_status = ssl_check_advanced(host, resolved_ips)
+            if ssl_status == "valid":
+                info.append(t("ssl_valid", lang))
+            else:
+                add_problem(f"ssl_{ssl_status}", 15, SUSPICIOUS_CAP)
 
-            # A pontuação do IP nunca domina a decisão final. Um score alto no
-            # AbuseIPDB acrescenta apenas 1 ponto; scores baixos/médios entram
-            # como informação contextual porque podem refletir IPs partilhados.
+        # 3. Reputação. Se nenhum serviço responder, o link nunca fica a verde.
+        gsb_result = check_google_safe_browsing(parsed_url._replace(fragment="").geturl())
+        if gsb_result is True:
+            add_problem("gsb_malicious", 50, CONFIRMED_THREAT_CAP)
+        elif gsb_result is False:
+            info.append(t("gsb_clean", lang))
+        else:
+            info.append(t("gsb_unavailable", lang))
+
+        vt_answered = False
+        # Com o resultado já em "perigoso", poupa a quota do VirusTotal.
+        if risk_score < SUSPICIOUS_MIN:
+            info.append(t("vt_skipped_risky", lang))
+        elif not is_ip:
+            vt_result = check_virustotal(domain)
+            vt_stats = vt_result["stats"]
+            if vt_stats:
+                vt_answered = True
+                malicious = vt_stats.get("malicious", 0)
+                suspicious = vt_stats.get("suspicious", 0)
+                if malicious > 3:
+                    add_problem("virustotal_malicious", 30, DANGER_CAP)
+                elif malicious > 0 or suspicious > 1:
+                    add_problem("virustotal_suspicious", 15, SUSPICIOUS_CAP)
+                else:
+                    info.append(t("virustotal_clean", lang))
+            else:
+                risk_score -= 10
+                unknown = vt_result["status"] == "desconhecido"
+                info.append(t("virustotal_unknown" if unknown else "virustotal_unavailable", lang))
+
+        if gsb_result is None and not vt_answered:
+            add_problem("reputation_unavailable", 0, SUSPICIOUS_CAP)
+
+        # O IP é um sinal auxiliar, porque pode ser partilhado por muitos sites
+        # (Cloudflare, AWS). Só é consultado quando já há algum problema.
+        if problems and resolved_ips:
+            ip_abuse_score = check_ip_abuse(resolved_ips[0])
             if ip_abuse_score is None:
                 info.append(t("abuseipdb_unavailable", lang))
             elif ip_abuse_score > 50:
-                score += 1
-                risk_score -= 10
-                problems.append(t("abuseipdb_ip_suspicious", lang))
+                add_problem("abuseipdb_ip_suspicious", 10)
             elif ip_abuse_score >= 1:
                 info.append(t("abuseipdb_ip_reports", lang))
+    else:
+        info.append(t("vt_skipped_invalid", lang))
 
     risk_score = max(0, min(100, risk_score))
 
-    if risk_score >= 80:
+    if risk_score >= LOW_RISK_MIN:
         status_key = "low"
         status = t("status_low", lang)
         risk_explanation = t("site_safe", lang)
-    elif risk_score >= 60:
+    elif risk_score >= SUSPICIOUS_MIN:
         status_key = "suspicious"
         status = t("status_suspicious", lang)
         risk_explanation = t("site_suspicious", lang)
@@ -941,4 +1021,4 @@ def check():
 
 
 if __name__ == "__main__":
-        app.run(host="0.0.0.0", port=int(os.environ.get("PORT")))
+        app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
